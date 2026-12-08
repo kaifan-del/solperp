@@ -3,17 +3,23 @@
 
 const MARKETS = [
   { id:'SOL', pair:'SOL-PERP', coin:'SOL', jup:'So11111111111111111111111111111111111111112',
-    cg:'solana', cb:'SOL-USD', priceDec:2, sizeDec:2, oiBase:184_000_000, volBase:96_000_000 },
+    cg:'solana', cb:'SOL-USD', priceDec:2, sizeDec:2, oiBase:184_000_000, volBase:96_000_000,
+    quoteDepth:5_000_000 },
   { id:'BTC', pair:'BTC-PERP', coin:'BTC', jup:'3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh',
-    cg:'bitcoin', cb:'BTC-USD', priceDec:1, sizeDec:4, oiBase:912_000_000, volBase:640_000_000 },
+    cg:'bitcoin', cb:'BTC-USD', priceDec:1, sizeDec:4, oiBase:912_000_000, volBase:640_000_000,
+    quoteDepth:20_000_000 },
   { id:'ETH', pair:'ETH-PERP', coin:'ETH', jup:'7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs',
-    cg:'ethereum', cb:'ETH-USD', priceDec:2, sizeDec:3, oiBase:438_000_000, volBase:310_000_000 },
+    cg:'ethereum', cb:'ETH-USD', priceDec:2, sizeDec:3, oiBase:438_000_000, volBase:310_000_000,
+    quoteDepth:10_000_000 },
 ];
-const FEE_RATE = 0.00035;          // 0.035% taker
+const FEE_RATE = 0.0005;           // 0.05% taker, paid into the liquidity vault
 const MMR = 0.005;                 // maintenance margin rate 0.5%
-const SLIPPAGE = 0.0002;           // 2 bps adverse on market fills
 const FUNDING_INTERVAL_MS = 60_000; // demo-accelerated funding charge
 const START_BALANCE = 10_000;
+const VAULT_SEED = 1_000_000;      // paper USDC seeded into the liquidity vault
+const REPEG_ALPHA = 0.12;          // vAMM peg pull toward index per tick
+const TFS = [60,300,900,3600,14400]; // chart timeframes (seconds): 1m 5m 15m 1h 4h
+const TF_LABEL = {60:'1m',300:'5m',900:'15m',3600:'1h',14400:'4h'};
 
 const $ = id => document.getElementById(id);
 const clamp = (v,a,b)=>Math.min(b,Math.max(a,v));
@@ -35,25 +41,46 @@ function fmtTime(ts){ const d=new Date(ts);
 const marketState = {};
 for (const m of MARKETS) marketState[m.id] = {
   def:m, index:0, mark:0, prevMark:0, change24h:null, high24h:0, low24h:0,
-  funding8h:0.0001, oi:m.oiBase, vol:m.volBase, candles:[], lastTickAt:0,
+  funding8h:0, oi:m.oiBase, vol:m.volBase, lastTickAt:0,
+  candlesByTf:Object.fromEntries(TFS.map(tf=>[tf,[]])),
+  amm:null, // {base, quote} virtual reserves, set on first index tick
 };
 let currentId = 'SOL';
+let timeframe = 60; // selected chart timeframe, seconds
 let side = 'long';
 let leverage = 10;
 let feedSource = 'connecting'; // jupiter | coinbase | coingecko | simulated
 let feedFailures = 0;
 let nextFundingAt = Date.now() + FUNDING_INTERVAL_MS;
 
-let account = { cash:START_BALANCE, realized:0, positions:[], history:[] };
+function freshVault(){
+  return { balance:VAULT_SEED, totalShares:VAULT_SEED, userShares:0, feesEarned:0 };
+}
+function freshAccount(){
+  return { version:2, cash:START_BALANCE, realized:0, positions:[], history:[],
+    vault:freshVault() };
+}
+let account = freshAccount();
 function saveAccount(){ try{ localStorage.setItem('solperp-v1', JSON.stringify(account)); }catch(e){} }
 function loadAccount(){
   try{
     const raw = localStorage.getItem('solperp-v1'); if(!raw) return;
     const a = JSON.parse(raw);
-    if (a && isFinite(a.cash) && Array.isArray(a.positions) && Array.isArray(a.history)) account = a;
+    if (a && isFinite(a.cash) && Array.isArray(a.positions) && Array.isArray(a.history)){
+      account = a;
+      // migrate v1 state: add the liquidity vault without touching balances
+      const v = a.vault;
+      if (!v || !isFinite(v.balance) || !isFinite(v.totalShares) ||
+          !isFinite(v.userShares) || !(v.totalShares>0)) account.vault = freshVault();
+      if (!isFinite(account.vault.feesEarned)) account.vault.feesEarned = 0;
+      account.version = 2;
+    }
   }catch(e){}
 }
 loadAccount();
+const V = ()=>account.vault;
+function vaultSharePrice(){ const v=V(); return v.totalShares>0 ? v.balance/v.totalShares : 1; }
+function userLpValue(){ return V().userShares * vaultSharePrice(); }
 
 const cur = ()=>marketState[currentId];
 const markOf = id => marketState[id].mark;
@@ -67,6 +94,88 @@ function toast(title, body, kind){
   el.append(t,s); $('toasts').appendChild(el);
   setTimeout(()=>{ el.style.opacity='0'; el.style.transition='opacity .3s';
     setTimeout(()=>el.remove(),320); }, 4200);
+}
+
+/* ---------------- virtual AMM (vAMM) ----------------
+   Each market has virtual base/quote reserves on a constant-product curve
+   (base * quote = k), Drift-style. Mark price = quote / base. Orders trade
+   against the curve, so size moves the price (real price impact). The peg is
+   pulled toward the live index price every tick (re-peg), and the funding
+   rate is derived from the mark-vs-index premium, so order-flow dislocations
+   decay back to reality instead of drifting forever. */
+function ammInit(s, price){
+  s.amm = { base:s.def.quoteDepth/price, quote:s.def.quoteDepth };
+}
+function ammMark(s){ return s.amm && s.amm.base>0 ? s.amm.quote/s.amm.base : 0; }
+function ammRepeg(s){
+  if(!s.amm || !(s.index>0)) return;
+  const targetQuote = s.amm.base * s.index; // quote reserve that prices mark = index
+  s.amm.quote += (targetQuote - s.amm.quote) * REPEG_ALPHA;
+}
+/* Quote opening a position of `notional` USD against the curve (no mutation).
+   Long: quote in, base out. Short: base in, quote out = notional. */
+function ammQuoteOpen(s, side_, notional){
+  if(!s.amm || !(notional>0)) return null;
+  const {base:x, quote:y} = s.amm, k = x*y, mark = y/x;
+  let size, exec;
+  if(side_==='long'){
+    size = x - k/(y+notional);
+    exec = notional/size;
+  }else{
+    if(notional >= y*0.9) return null; // curve cannot pay out that much quote
+    size = k/(y-notional) - x;
+    exec = notional/size;
+  }
+  if(!(size>0) || !isFinite(exec)) return null;
+  return { size, exec,
+    impact:(exec/mark-1)*100,                       // vs current mark, %
+    slippage:(s.index>0 ? (exec/s.index-1)*100 : 0) }; // vs index, %
+}
+function ammExecuteOpen(s, side_, notional){
+  const q = ammQuoteOpen(s, side_, notional); if(!q) return null;
+  if(side_==='long'){ s.amm.base -= q.size; s.amm.quote += notional; }
+  else { s.amm.base += q.size; s.amm.quote -= notional; }
+  s.prevMark = s.mark; s.mark = ammMark(s);
+  return q;
+}
+/* Quote closing position p against the curve (no mutation).
+   Long close sells base back; short close buys base back. */
+function ammQuoteClose(s, p){
+  if(!s.amm) return null;
+  const {base:x, quote:y} = s.amm, k = x*y;
+  let quoteFlow, exit;
+  if(p.side==='long'){
+    quoteFlow = y - k/(x+p.size);        // quote received
+    exit = quoteFlow/p.size;
+    return { exit, pnl:quoteFlow - p.size*p.entry };
+  }
+  if(p.size >= x*0.9) return null;
+  quoteFlow = k/(x-p.size) - y;          // quote paid to buy back
+  exit = quoteFlow/p.size;
+  return { exit, pnl:p.size*p.entry - quoteFlow };
+}
+function ammExecuteClose(s, p){
+  const q = ammQuoteClose(s, p); if(!q) return null;
+  if(p.side==='long'){ s.amm.base += p.size; s.amm.quote -= q.exit*p.size; }
+  else { s.amm.base -= p.size; s.amm.quote += q.exit*p.size; }
+  s.prevMark = s.mark; s.mark = ammMark(s);
+  return q;
+}
+/* Order-book levels derived from the curve: the price/size needed to walk
+   the curve to each level. Cumulative size is base amount traded. */
+function ammBookLevels(s, dir, rows){
+  if(!s.amm) return [];
+  const {base:x, quote:y} = s.amm, k = x*y, mark = y/x;
+  const levels=[]; let prevCum=0;
+  for(let i=1;i<=rows;i++){
+    const mult = 1 + dir*0.00025*Math.pow(i,1.35);
+    const price = mark*mult;
+    const baseAtPrice = Math.sqrt(k/price);
+    const cum = Math.abs(baseAtPrice - x);
+    levels.push({ price, size:Math.max(0,cum-prevCum), total:cum });
+    prevCum = cum;
+  }
+  return levels;
 }
 
 /* ---------------- price feed ---------------- */
@@ -145,42 +254,69 @@ function applyTick(id, price){
   const s=marketState[id];
   s.index=price;
   s.prevMark=s.mark;
-  s.mark = s.mark>0 ? s.mark + (price-s.mark)*0.35 : price; // EMA mark
+  if(!s.amm) ammInit(s, price);
+  else ammRepeg(s); // pull the peg toward the live index
+  s.mark = ammMark(s);
+  // funding from mark-vs-index premium (8h rate), clamped like real venues
+  const premium = (s.mark-price)/price;
+  s.funding8h = clamp(premium/3, -0.0005, 0.0005);
   s.lastTickAt=Date.now();
   if(!s.high24h || price>s.high24h) s.high24h=price;
   if(!s.low24h || price<s.low24h) s.low24h=price;
-  // candle aggregation (1m)
-  const bucket=Math.floor(Date.now()/60000)*60000;
-  const last=s.candles[s.candles.length-1];
-  if(last && last.t===bucket){
-    last.h=Math.max(last.h,price); last.l=Math.min(last.l,price); last.c=price;
-  } else {
-    s.candles.push({t:bucket,o:price,h:price,l:price,c:price});
-    if(s.candles.length>240) s.candles.splice(0,s.candles.length-240);
+  // candle aggregation for every timeframe, so switching TF stays live
+  const nowMs=Date.now();
+  for(const tf of TFS){
+    const bucket=Math.floor(nowMs/(tf*1000))*(tf*1000);
+    const arr=s.candlesByTf[tf], last=arr[arr.length-1];
+    if(last && last.t===bucket){
+      last.h=Math.max(last.h,price); last.l=Math.min(last.l,price); last.c=price;
+    } else {
+      arr.push({t:bucket,o:price,h:price,l:price,c:price});
+      if(arr.length>300) arr.splice(0,arr.length-300);
+    }
   }
   checkLiquidations(id);
 }
 
-/* seed chart history + 24h stats from Coinbase (best effort) */
-async function seedMarket(m){
+/* seed chart history per timeframe + 24h stats from Coinbase (best effort).
+   Coinbase granularities cover 60/300/900/3600; 4h is aggregated from 1h. */
+async function seedTf(m, tf){
   const s=marketState[m.id];
   try{
-    const end=new Date(), start=new Date(Date.now()-150*60000);
+    const end=new Date(), start=new Date(Date.now()-240*tf*1000);
     const iso=d=>d.toISOString().replace(/\.\d+Z$/,'Z');
     const r=await fetch('https://api.exchange.coinbase.com/products/'+m.cb+
-      '/candles?granularity=60&start='+iso(start)+'&end='+iso(end));
-    if(r.ok){
-      const rows=await r.json();
-      if(Array.isArray(rows)&&rows.length){
-        const seeded=rows.map(rw=>({t:rw[0]*1000,l:rw[1],h:rw[2],o:rw[3],c:rw[4]}))
-          .sort((a,b)=>a.t-b.t);
-        const liveBucket=Math.floor(Date.now()/60000)*60000;
-        s.candles=seeded.filter(c=>c.t<liveBucket).concat(
-          s.candles.filter(c=>c.t>=liveBucket));
-        if(!(s.index>0)) applyTick(m.id, seeded[seeded.length-1].c);
-      }
-    }
+      '/candles?granularity='+tf+'&start='+iso(start)+'&end='+iso(end));
+    if(!r.ok) return;
+    const rows=await r.json();
+    if(!Array.isArray(rows)||!rows.length) return;
+    const seeded=rows.map(rw=>({t:rw[0]*1000,l:rw[1],h:rw[2],o:rw[3],c:rw[4]}))
+      .sort((a,b)=>a.t-b.t);
+    const liveBucket=Math.floor(Date.now()/(tf*1000))*(tf*1000);
+    s.candlesByTf[tf]=seeded.filter(c=>c.t<liveBucket).concat(
+      s.candlesByTf[tf].filter(c=>c.t>=liveBucket));
+    if(tf===60 && !(s.index>0)) applyTick(m.id, seeded[seeded.length-1].c);
   }catch(e){/* history is optional */}
+}
+function aggregate4h(m){
+  const s=marketState[m.id], src=s.candlesByTf[3600];
+  if(!src.length) return;
+  const liveBucket=Math.floor(Date.now()/14400000)*14400000;
+  const buckets=new Map();
+  for(const c of src){
+    const t=Math.floor(c.t/14400000)*14400000;
+    if(t>=liveBucket) continue; // live bucket is built from ticks
+    const b=buckets.get(t);
+    if(!b) buckets.set(t,{t,o:c.o,h:c.h,l:c.l,c:c.c});
+    else { b.h=Math.max(b.h,c.h); b.l=Math.min(b.l,c.l); b.c=c.c; }
+  }
+  s.candlesByTf[14400]=[...buckets.values()].sort((a,b)=>a.t-b.t).concat(
+    s.candlesByTf[14400].filter(c=>c.t>=liveBucket));
+}
+async function seedMarket(m){
+  const s=marketState[m.id];
+  await Promise.all([60,300,900,3600].map(tf=>seedTf(m,tf)));
+  aggregate4h(m);
   try{
     const r=await fetch('https://api.exchange.coinbase.com/products/'+m.cb+'/stats');
     if(r.ok){ const d=await r.json();
@@ -200,7 +336,8 @@ function posUpnl(p){
   return (p.side==='long'?1:-1)*(mark-p.entry)*p.size;
 }
 function equity(){
-  return account.cash + account.positions.reduce((sum,p)=>sum+p.margin+posUpnl(p),0);
+  return account.cash + userLpValue() +
+    account.positions.reduce((sum,p)=>sum+p.margin+posUpnl(p),0);
 }
 function logHistory(event, market, details, pnl){
   account.history.unshift({t:Date.now(),event,market,details,pnl:(pnl==null?null:pnl)});
@@ -217,28 +354,41 @@ function placeOrder(){
       'Need '+fmtUsd(margin+fee)+' USDC (margin + fee) but only '+fmtUsd(account.cash)+' available.','error');
     return;
   }
-  const exec=s.mark*(side==='long'?(1+SLIPPAGE):(1-SLIPPAGE));
-  const size=notional/exec;
+  const q=ammExecuteOpen(s, side, notional);
+  if(!q){
+    toast('Order too large','Size exceeds vAMM liquidity for '+m.pair+'. Reduce the size.','error');
+    return;
+  }
+  const exec=q.exec, size=q.size;
   account.cash-=margin+fee;
+  V().balance+=fee; V().feesEarned+=fee; // taker fee goes to the liquidity vault
   const p={ id:Date.now()+'-'+Math.random().toString(36).slice(2,7), market:m.id, side,
     size, entry:exec, leverage, margin, openedAt:Date.now(), fundingPaid:0 };
   account.positions.push(p);
   logHistory(side==='long'?'Open Long':'Open Short', m.pair,
-    size.toFixed(m.sizeDec)+' '+m.coin+' @ '+fmtPrice(m,exec)+' · '+leverage+'x', null);
-  saveAccount(); renderPositions(); renderAccount(); renderOrderSummary();
+    size.toFixed(m.sizeDec)+' '+m.coin+' @ '+fmtPrice(m,exec)+' · '+leverage+
+    'x · impact '+q.impact.toFixed(3)+'%', null);
+  pushUserTrade(m.id, exec, size, side==='long'?1:-1);
+  saveAccount(); renderPositions(); renderAccount(); renderOrderSummary(); renderLiquidity();
   toast((side==='long'?'Long':'Short')+' opened',
-    m.pair+' · '+size.toFixed(m.sizeDec)+' '+m.coin+' @ '+fmtPrice(m,exec),'success');
+    m.pair+' · '+size.toFixed(m.sizeDec)+' '+m.coin+' @ '+fmtPrice(m,exec)+
+    ' · impact '+q.impact.toFixed(3)+'%','success');
 }
 function closePosition(id, reason){
   const i=account.positions.findIndex(p=>p.id===id); if(i<0) return;
-  const p=account.positions[i], m=marketState[p.market].def, mark=markOf(p.market);
-  const pnl=posUpnl(p), fee=p.size*mark*FEE_RATE;
+  const p=account.positions[i], s=marketState[p.market], m=s.def;
+  const q=ammExecuteClose(s, p);
+  const exit=q?q.exit:markOf(p.market);
+  const pnl=q?q.pnl:posUpnl(p), fee=p.size*exit*FEE_RATE;
   account.cash+=p.margin+pnl-fee;
   account.realized+=pnl-fee;
+  // the vault is the counterparty: it pays out profits, absorbs losses, earns the fee
+  V().balance+=fee-pnl; V().feesEarned+=fee;
   account.positions.splice(i,1);
   logHistory(reason||'Close', m.pair,
-    p.size.toFixed(m.sizeDec)+' '+m.coin+' @ '+fmtPrice(m,mark), pnl-fee);
-  saveAccount(); renderPositions(); renderAccount(); renderOrderSummary();
+    p.size.toFixed(m.sizeDec)+' '+m.coin+' @ '+fmtPrice(m,exit), pnl-fee);
+  pushUserTrade(m.id, exit, p.size, p.side==='long'?-1:1);
+  saveAccount(); renderPositions(); renderAccount(); renderOrderSummary(); renderLiquidity();
   toast('Position closed', m.pair+' realized '+fmtSigned(pnl-fee)+' USDC',
     pnl-fee>=0?'success':'error');
 }
@@ -250,11 +400,13 @@ function checkLiquidations(marketId){
     const hit = p.side==='long' ? mark<=liq : mark>=liq;
     if(hit){
       const m=marketState[p.market].def;
+      ammExecuteClose(marketState[p.market], p); // unwind against the curve
       account.positions=account.positions.filter(x=>x.id!==p.id);
       account.realized-=p.margin;
+      V().balance+=p.margin; // forfeited margin goes to the liquidity vault
       logHistory('Liquidated', m.pair,
         p.size.toFixed(m.sizeDec)+' '+m.coin+' · liq '+fmtPrice(m,liq), -p.margin);
-      saveAccount(); renderPositions(); renderAccount(); renderOrderSummary();
+      saveAccount(); renderPositions(); renderAccount(); renderOrderSummary(); renderLiquidity();
       toast('Position liquidated', m.pair+' margin of '+fmtUsd(p.margin)+' USDC lost.','error');
     } else {
       // Margin call warning: fires once when 20% of the position margin is
@@ -281,8 +433,9 @@ function applyFunding(){
     account.cash-=signed; account.realized-=signed; p.fundingPaid+=signed; charged+=signed;
   }
   if(account.positions.length){
+    V().balance+=charged; // net funding settles against the vault counterparty
     logHistory('Funding','—','Demo funding charge applied', -charged);
-    saveAccount(); renderPositions(); renderAccount();
+    saveAccount(); renderPositions(); renderAccount(); renderLiquidity();
   }
 }
 
@@ -301,7 +454,7 @@ function renderMarketTabs(){
 function renderStats(){
   const s=cur(), m=s.def;
   $('statMarket').textContent=m.pair;
-  $('chartTitle').textContent=m.pair+' · 1m';
+  $('chartTitle').textContent=m.pair+' · '+TF_LABEL[timeframe];
   const markEl=$('statMark');
   markEl.textContent=s.mark>0?fmtPrice(m,s.mark):'—';
   markEl.className='stat-value big '+(s.mark>=s.prevMark?'up':'down');
@@ -331,7 +484,7 @@ function drawChart(){
   if(canvas.width!==W*dpr||canvas.height!==H*dpr){ canvas.width=W*dpr; canvas.height=H*dpr; }
   const ctx=canvas.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.clearRect(0,0,W,H);
-  const candles=s.candles.slice(-90);
+  const candles=s.candlesByTf[timeframe].slice(-90);
   ctx.font='11px -apple-system,Segoe UI,Roboto,sans-serif';
   if(candles.length<2){
     ctx.fillStyle='#5c6f80'; ctx.textAlign='center';
@@ -356,7 +509,11 @@ function drawChart(){
   const step=Math.max(1,Math.floor(candles.length/5));
   for(let i=0;i<candles.length;i+=step){
     const x=(i+0.5)/candles.length*plotW;
-    ctx.fillStyle='#5c6f80'; ctx.fillText(fmtTime(candles[i].t).slice(0,5),x,H-6);
+    const d=new Date(candles[i].t);
+    const label=timeframe>=14400
+      ? (d.getMonth()+1)+'/'+d.getDate()+' '+fmtTime(candles[i].t).slice(0,5)
+      : fmtTime(candles[i].t).slice(0,5);
+    ctx.fillStyle='#5c6f80'; ctx.fillText(label,x,H-6);
   }
   // candles
   const cw=plotW/candles.length, bw=Math.max(1.5,cw*0.62);
@@ -396,34 +553,33 @@ function tickSize(price){
   return Math.max(mag/2, Math.pow(10,-4));
 }
 function renderBook(){
-  const s=cur(), m=s.def; if(!(s.mark>0)) return;
-  const tick=tickSize(s.mark), rows=13;
+  const s=cur(), m=s.def; if(!(s.mark>0) || !s.amm) return;
+  const rows=13;
   const mkRows=(dir)=>{
-    let total=0, html='';
-    const levels=[]; let offset=0;
-    for(let i=1;i<=rows;i++){
-      offset+=tick*(0.6+Math.random()*0.9);
-      const price=s.mark+dir*offset;
-      const size=(Math.random()**2)*(m.id==='BTC'?2.4:m.id==='ETH'?42:900)+ (m.id==='BTC'?0.02:m.id==='ETH'?0.4:8);
-      total+=size; levels.push({price,size,total});
-    }
-    const maxTotal=total;
+    const levels=ammBookLevels(s,dir,rows);
+    const maxTotal=levels.length?levels[levels.length-1].total:1;
     const ordered=dir>0?[...levels].reverse():levels;
-    for(const l of ordered){
+    return ordered.map(l=>{
       const w=(l.total/maxTotal*100).toFixed(1);
-      html+='<div class="book-row" data-price="'+l.price+'"><div class="depth" style="width:'+w+'%"></div>'+
+      return '<div class="book-row" data-price="'+l.price+'"><div class="depth" style="width:'+w+'%"></div>'+
         '<span class="bp">'+fmtPrice(m,l.price)+'</span><span>'+l.size.toFixed(m.sizeDec)+
         '</span><span>'+l.total.toFixed(m.sizeDec)+'</span></div>';
-    }
-    return html;
+    }).join('');
   };
   $('bookAsks').innerHTML=mkRows(1);
   $('bookBids').innerHTML=mkRows(-1);
-  const spread=tick*1.4;
+  const asks=ammBookLevels(s,1,1), bids=ammBookLevels(s,-1,1);
+  const spread=(asks.length&&bids.length)?asks[0].price-bids[0].price:0;
   $('bookSpread').innerHTML=fmtPrice(m,s.mark)+
-    ' <span class="spread-note">spread '+fmtPrice(m,spread)+' ('+(spread/s.mark*100).toFixed(3)+'%)</span>';
+    ' <span class="spread-note">vAMM mark · curve spread '+fmtPrice(m,spread)+
+    ' ('+(spread/s.mark*100).toFixed(3)+'%)</span>';
 }
 const tradesFeed=[];
+function pushUserTrade(marketId, price, size, dir){
+  tradesFeed.unshift({market:marketId,price,size,dir,t:Date.now(),own:true});
+  if(tradesFeed.length>40) tradesFeed.length=40;
+  if(!$('tradesView').hidden) renderTrades();
+}
 function pushTrade(){
   const s=cur(), m=s.def; if(!(s.mark>0)) return;
   const dir=Math.random()>0.5?1:-1;
@@ -437,6 +593,7 @@ function renderTrades(){
   const m=cur().def;
   $('tradesList').innerHTML=tradesFeed.filter(t=>t.market===m.id).map(t=>
     '<div class="trade-row"><span class="'+(t.dir>0?'up':'down')+'">'+fmtPrice(m,t.price)+
+    (t.own?' <span class="own-tag">you</span>':'')+
     '</span><span>'+t.size.toFixed(m.sizeDec)+'</span><span class="tt">'+fmtTime(t.t)+'</span></div>'
   ).join('')||'<div class="empty">Waiting for trades…</div>';
 }
@@ -470,8 +627,15 @@ function renderOrderSummary(){
   if(s.mark>0 && !$('sizeCoin').value && parseFloat($('sizeUsd').value)>0)
     $('sizeCoin').value=(parseFloat($('sizeUsd').value)/s.mark).toFixed(m.sizeDec+2);
   const notional=parseFloat($('sizeUsd').value)||0;
-  const exec=s.mark>0?s.mark*(side==='long'?(1+SLIPPAGE):(1-SLIPPAGE)):0;
+  const q=(s.mark>0&&notional>0)?ammQuoteOpen(s,side,notional):null;
+  const exec=q?q.exec:0;
   $('sumEntry').textContent=exec>0?fmtPrice(m,exec):'—';
+  const imp=$('sumImpact');
+  imp.textContent=q?q.impact.toFixed(3)+'%':'—';
+  imp.className=q&&Math.abs(q.impact)>0.5?'down':'';
+  const slp=$('sumSlippage');
+  slp.textContent=q?(q.slippage>=0?'+':'−')+Math.abs(q.slippage).toFixed(3)+'% vs index':'—';
+  slp.className=q&&Math.abs(q.slippage)>0.5?'down':'';
   $('sumLiq').textContent=exec>0?fmtPrice(m,liqPrice(side,exec,leverage)):'—';
   $('sumMargin').textContent=fmtUsd(notional/leverage)+' USDC';
   $('sumFee').textContent=fmtUsd(notional*FEE_RATE)+' USDC';
@@ -487,6 +651,55 @@ function renderAccount(){
   const u=$('accUpnl'); u.textContent=fmtSigned(upnl); u.className=upnl>=0?'up':'down';
   const r=$('accRpnl'); r.textContent=fmtSigned(account.realized);
   r.className=account.realized>=0?'up':'down';
+  $('accLp').textContent=fmtUsd(userLpValue());
+}
+/* ---------------- liquidity vault panel ---------------- */
+function renderLiquidity(){
+  const s=cur(), m=s.def, v=V();
+  $('vaultTvl').textContent=fmtUsd(v.balance)+' USDC';
+  $('vaultSharePrice').textContent=vaultSharePrice().toFixed(4);
+  $('vaultFees').textContent=fmtUsd(v.feesEarned)+' USDC';
+  const sharePct=v.totalShares>0?v.userShares/v.totalShares*100:0;
+  $('vaultYourLp').textContent=fmtUsd(userLpValue())+' USDC ('+sharePct.toFixed(2)+'%)';
+  $('liqMarket').textContent=m.pair+' vAMM';
+  if(s.amm){
+    $('ammBase').textContent=fmtUsd(s.amm.base,m.sizeDec)+' '+m.coin;
+    $('ammQuote').textContent=fmtUsd(s.amm.quote,0)+' USDC';
+    $('ammK').textContent=(s.amm.base*s.amm.quote).toExponential(3);
+    const prem=s.index>0?(s.mark-s.index)/s.index*100:0;
+    $('ammMarkIndex').textContent=fmtPrice(m,s.mark)+' / '+(s.index>0?fmtPrice(m,s.index):'—')+
+      ' ('+(prem>=0?'+':'−')+Math.abs(prem).toFixed(3)+'%)';
+  }else{
+    $('ammBase').textContent=$('ammQuote').textContent=$('ammK').textContent=$('ammMarkIndex').textContent='—';
+  }
+}
+function lpDeposit(){
+  const amt=parseFloat($('lpAmount').value);
+  if(!(amt>0)){ toast('Invalid amount','Enter a deposit amount greater than zero.','error'); return; }
+  if(amt>account.cash){
+    toast('Insufficient balance','Only '+fmtUsd(account.cash)+' USDC available to deposit.','error');
+    return;
+  }
+  const v=V(), shares=amt/vaultSharePrice();
+  account.cash-=amt; v.balance+=amt; v.totalShares+=shares; v.userShares+=shares;
+  logHistory('LP Deposit','Vault',fmtUsd(amt)+' USDC · '+shares.toFixed(2)+' shares',null);
+  saveAccount(); renderAccount(); renderOrderSummary(); renderLiquidity(); renderPositions();
+  toast('Deposited to vault',fmtUsd(amt)+' USDC · you now hold '+
+    (v.userShares/v.totalShares*100).toFixed(2)+'% of the vault.','success');
+}
+function lpWithdraw(){
+  const amt=parseFloat($('lpAmount').value);
+  if(!(amt>0)){ toast('Invalid amount','Enter a withdrawal amount greater than zero.','error'); return; }
+  const v=V(), maxOut=userLpValue();
+  if(amt>maxOut+1e-9){
+    toast('Insufficient LP balance','Your LP position is worth '+fmtUsd(maxOut)+' USDC.','error');
+    return;
+  }
+  const shares=amt/vaultSharePrice();
+  v.balance-=amt; v.totalShares-=shares; v.userShares-=shares; account.cash+=amt;
+  logHistory('LP Withdraw','Vault',fmtUsd(amt)+' USDC · '+shares.toFixed(2)+' shares burned',null);
+  saveAccount(); renderAccount(); renderOrderSummary(); renderLiquidity(); renderPositions();
+  toast('Withdrawn from vault',fmtUsd(amt)+' USDC returned to your balance.','success');
 }
 function renderPositions(){
   const body=$('positionsBody');
@@ -516,7 +729,7 @@ function renderPositions(){
 }
 function renderAll(){
   renderMarketTabs(); renderStats(); drawChart();
-  renderPositions(); renderAccount(); renderOrderSummary();
+  renderPositions(); renderAccount(); renderOrderSummary(); renderLiquidity();
 }
 
 /* ---------------- wallet (Phantom) ---------------- */
@@ -577,10 +790,22 @@ document.querySelectorAll('.pct-row button').forEach(btn=>{
 $('placeBtn').onclick=placeOrder;
 $('walletBtn').onclick=connectWallet;
 $('resetBtn').onclick=()=>{
-  account={cash:START_BALANCE,realized:0,positions:[],history:[]};
-  saveAccount(); renderPositions(); renderAccount(); renderOrderSummary();
-  toast('Account reset','Paper balance restored to 10,000 USDC.','success');
+  account=freshAccount();
+  for(const m of MARKETS){ const s=marketState[m.id];
+    if(s.index>0){ ammInit(s,s.index); s.mark=ammMark(s); } }
+  saveAccount(); renderPositions(); renderAccount(); renderOrderSummary(); renderLiquidity();
+  toast('Account reset','Paper balance restored to 10,000 USDC, vault re-seeded.','success');
 };
+$('lpDeposit').onclick=lpDeposit;
+$('lpWithdraw').onclick=lpWithdraw;
+document.querySelectorAll('.tf-btn').forEach(btn=>{
+  btn.onclick=()=>{
+    timeframe=parseInt(btn.getAttribute('data-tf'),10)||60;
+    document.querySelectorAll('.tf-btn').forEach(b=>
+      b.classList.toggle('active',b===btn));
+    renderStats(); drawChart();
+  };
+});
 $('tabBook').onclick=()=>{ $('tabBook').classList.add('active'); $('tabTrades').classList.remove('active');
   $('bookView').hidden=false; $('tradesView').hidden=true; };
 $('tabTrades').onclick=()=>{ $('tabTrades').classList.add('active'); $('tabBook').classList.remove('active');
@@ -591,25 +816,25 @@ $('tabHistory').onclick=()=>{ $('tabHistory').classList.add('active'); $('tabPos
   $('historyView').hidden=false; $('positionsView').hidden=true; };
 window.addEventListener('resize',drawChart);
 
-/* slow-moving simulated stats (OI / volume / funding drift) */
+/* slow-moving simulated stats (OI / volume; funding comes from the vAMM premium) */
 setInterval(()=>{
   for(const m of MARKETS){
     const s=marketState[m.id];
     s.oi*=1+(Math.random()-0.5)*0.0012;
     s.vol*=1+(Math.random()-0.5)*0.002;
-    s.funding8h=clamp(s.funding8h+(Math.random()-0.5)*0.00004,-0.0005,0.0005);
   }
 },4000);
 
 /* main loops */
 (async function init(){
-  renderMarketTabs(); syncOrderPanel(); renderPositions(); renderAccount(); updateFeedBadge();
+  renderMarketTabs(); syncOrderPanel(); renderPositions(); renderAccount();
+  renderLiquidity(); updateFeedBadge();
   await Promise.all(MARKETS.map(seedMarket));
   await pollPrices();
   renderAll(); renderBook();
   setInterval(pollPrices,2000);
   setInterval(()=>{ renderMarketTabs(); renderStats(); drawChart();
-    renderPositions(); renderAccount(); renderOrderSummary(); },1000);
+    renderPositions(); renderAccount(); renderOrderSummary(); renderLiquidity(); },1000);
   setInterval(renderBook,900);
   setInterval(pushTrade,750);
   setInterval(()=>{

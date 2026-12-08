@@ -44,7 +44,7 @@
         <button class="tab active" id="tabBook" type="button">Order Book</button>
         <button class="tab" id="tabTrades" type="button">Trades</button>
       </div>
-      <span class="panel-note">simulated depth</span>
+      <span class="panel-note">vAMM curve depth</span>
     </div>
     <div id="bookView">
       <div class="book-cols"><span>Price (USD)</span><span>Size</span><span>Total</span></div>
@@ -63,6 +63,13 @@
     <div class="panel chart-panel">
       <div class="panel-head">
         <span class="chart-title" id="chartTitle">SOL-PERP · 1m</span>
+        <div class="tf-group" role="group" aria-label="Chart timeframe">
+          <button class="tf-btn active" type="button" data-tf="60">1m</button>
+          <button class="tf-btn" type="button" data-tf="300">5m</button>
+          <button class="tf-btn" type="button" data-tf="900">15m</button>
+          <button class="tf-btn" type="button" data-tf="3600">1h</button>
+          <button class="tf-btn" type="button" data-tf="14400">4h</button>
+        </div>
         <span class="panel-note" id="chartNote">live ticks · history seeded from Coinbase</span>
       </div>
       <div class="chart-wrap" id="chartWrap"><canvas id="chart"></canvas></div>
@@ -92,6 +99,32 @@
           <tbody id="historyBody"></tbody>
         </table>
         <div class="empty" id="historyEmpty">No trades yet.</div>
+      </div>
+    </div>
+
+    <div class="panel liquidity-panel">
+      <div class="panel-head">
+        <span class="chart-title">Liquidity Vault · <span id="liqMarket">SOL-PERP vAMM</span></span>
+        <span class="panel-note">paper USDC · vault is the counterparty</span>
+      </div>
+      <div class="liq-grid">
+        <div class="liq-stat"><span class="stat-label">Vault TVL</span><span class="liq-value" id="vaultTvl">—</span></div>
+        <div class="liq-stat"><span class="stat-label">Share Price</span><span class="liq-value" id="vaultSharePrice">—</span></div>
+        <div class="liq-stat"><span class="stat-label">Fees Earned</span><span class="liq-value" id="vaultFees">—</span></div>
+        <div class="liq-stat"><span class="stat-label">Your LP Position</span><span class="liq-value" id="vaultYourLp">—</span></div>
+        <div class="liq-stat"><span class="stat-label">Base Reserve</span><span class="liq-value" id="ammBase">—</span></div>
+        <div class="liq-stat"><span class="stat-label">Quote Reserve</span><span class="liq-value" id="ammQuote">—</span></div>
+        <div class="liq-stat"><span class="stat-label">Curve k (x·y)</span><span class="liq-value" id="ammK">—</span></div>
+        <div class="liq-stat"><span class="stat-label">Mark / Index (premium)</span><span class="liq-value" id="ammMarkIndex">—</span></div>
+      </div>
+      <div class="lp-controls">
+        <div class="input-row lp-input">
+          <input type="number" id="lpAmount" value="1000" min="0" step="any" inputmode="decimal" aria-label="LP amount in USDC">
+          <span class="input-suffix">USDC</span>
+        </div>
+        <button class="lp-btn deposit" id="lpDeposit" type="button">Deposit</button>
+        <button class="lp-btn" id="lpWithdraw" type="button">Withdraw</button>
+        <span class="lp-note">Earn taker fees as an LP. Trader profits are paid from the vault; losses and liquidated margin flow back in.</span>
       </div>
     </div>
   </section>
@@ -129,13 +162,15 @@
 
       <dl class="order-summary">
         <div><dt>Entry Price (est.)</dt><dd id="sumEntry">—</dd></div>
+        <div><dt>Price Impact</dt><dd id="sumImpact">—</dd></div>
+        <div><dt>Slippage</dt><dd id="sumSlippage">—</dd></div>
         <div><dt>Liquidation Price</dt><dd id="sumLiq">—</dd></div>
         <div><dt>Margin Required</dt><dd id="sumMargin">—</dd></div>
-        <div><dt>Fee (0.035%)</dt><dd id="sumFee">—</dd></div>
+        <div><dt>Fee (0.05% to vault)</dt><dd id="sumFee">—</dd></div>
         <div><dt>Available</dt><dd id="sumAvail">—</dd></div>
       </dl>
       <button class="place-btn long" id="placeBtn" type="button">Long SOL-PERP</button>
-      <p class="order-note">Paper order against live prices. Funding is charged every 60s in this demo (8h rate ÷ 480).</p>
+      <p class="order-note">Paper order executed against the vAMM curve. Funding is charged every 60s in this demo (8h rate ÷ 480).</p>
     </div>
 
     <div class="panel account-panel">
@@ -146,6 +181,7 @@
         <div><dt>Margin Used</dt><dd id="accMargin">0.00</dd></div>
         <div><dt>Unrealized PnL</dt><dd id="accUpnl">0.00</dd></div>
         <div><dt>Realized PnL</dt><dd id="accRpnl">0.00</dd></div>
+        <div><dt>LP Position</dt><dd id="accLp">0.00</dd></div>
       </dl>
     </div>
   </aside>
@@ -154,7 +190,7 @@
 <footer class="footer">
   <span>SolPerp — perpetuals terminal for Solana markets.</span>
   <span>Prices: Jupiter Price API · Chart history: Coinbase · Fallback: CoinGecko.</span>
-  <span>Paper trading demo. Not financial advice. Liquidations are real in the engine — your margin can go to zero.</span>
+  <span>Paper trading demo with a virtual AMM and liquidity vault. Not financial advice. Liquidations are real in the engine — your margin can go to zero.</span>
 </footer>
 
 <div class="toasts" id="toasts" aria-live="polite"></div>
