@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SolPerp — Perpetuals Terminal on Solana</title>
+<meta name="description" content="SolPerp is a perpetual futures trading terminal for Solana markets: live prices, order book, leverage, isolated margin and a real risk engine. Paper trading on live market data.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0f14'/%3E%3Cpath d='M8 22 L14 10 L18 17 L24 8' stroke='%2350d2c1' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#0f2a28"/><path d="M8 22 L14 10 L18 17 L24 8" stroke="#50d2c1" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span class="brand-name">SolPerp</span>
+    <span class="badge-paper" title="Paper trading on live prices. No real funds are traded.">PAPER TRADING · LIVE PRICES</span>
+  </div>
+  <nav class="markets" id="marketTabs" aria-label="Markets"></nav>
+  <div class="top-right">
+    <span class="feed-badge" id="feedBadge" title="Price source">CONNECTING…</span>
+    <button class="wallet-btn" id="walletBtn" type="button">Connect Phantom</button>
+  </div>
+</header>
+
+<section class="statsbar" aria-label="Market statistics">
+  <div class="stat stat-main">
+    <span class="stat-label" id="statMarket">SOL-PERP</span>
+    <span class="stat-value big" id="statMark">—</span>
+    <span class="stat-change" id="statChange">—</span>
+  </div>
+  <div class="stat"><span class="stat-label">Index Price</span><span class="stat-value" id="statIndex">—</span></div>
+  <div class="stat"><span class="stat-label">24h High / Low</span><span class="stat-value" id="statHighLow">—</span></div>
+  <div class="stat"><span class="stat-label">Funding / 8h</span><span class="stat-value" id="statFunding">—</span></div>
+  <div class="stat"><span class="stat-label">Next Funding</span><span class="stat-value" id="statFundingTimer">—</span></div>
+  <div class="stat"><span class="stat-label">Open Interest</span><span class="stat-value" id="statOI">—</span></div>
+  <div class="stat"><span class="stat-label">24h Volume</span><span class="stat-value" id="statVolume">—</span></div>
+</section>
+
+<main class="layout">
+  <!-- Left: order book + trades -->
+  <aside class="panel book-panel">
+    <div class="panel-head">
+      <div class="tabs" role="tablist">
+        <button class="tab active" id="tabBook" type="button">Order Book</button>
+        <button class="tab" id="tabTrades" type="button">Trades</button>
+      </div>
+      <span class="panel-note">simulated depth</span>
+    </div>
+    <div id="bookView">
+      <div class="book-cols"><span>Price (USD)</span><span>Size</span><span>Total</span></div>
+      <div class="book-side asks" id="bookAsks"></div>
+      <div class="book-spread" id="bookSpread">—</div>
+      <div class="book-side bids" id="bookBids"></div>
+    </div>
+    <div id="tradesView" hidden>
+      <div class="book-cols"><span>Price (USD)</span><span>Size</span><span>Time</span></div>
+      <div class="trades-list" id="tradesList"></div>
+    </div>
+  </aside>
+
+  <!-- Center: chart + positions -->
+  <section class="center-col">
+    <div class="panel chart-panel">
+      <div class="panel-head">
+        <span class="chart-title" id="chartTitle">SOL-PERP · 1m</span>
+        <span class="panel-note" id="chartNote">live ticks · history seeded from Coinbase</span>
+      </div>
+      <div class="chart-wrap" id="chartWrap"><canvas id="chart"></canvas></div>
+    </div>
+
+    <div class="panel positions-panel">
+      <div class="panel-head">
+        <div class="tabs" role="tablist">
+          <button class="tab active" id="tabPositions" type="button">Positions <span class="count" id="posCount">0</span></button>
+          <button class="tab" id="tabHistory" type="button">History</button>
+        </div>
+        <button class="ghost-btn" id="resetBtn" type="button" title="Reset paper account to 10,000 USDC">Reset account</button>
+      </div>
+      <div class="table-wrap" id="positionsView">
+        <table class="data-table">
+          <thead><tr>
+            <th>Market</th><th>Side</th><th>Size</th><th>Entry</th><th>Mark</th>
+            <th>Liq. Price</th><th>Margin</th><th>uPnL</th><th></th>
+          </tr></thead>
+          <tbody id="positionsBody"></tbody>
+        </table>
+        <div class="empty" id="positionsEmpty">No open positions. Place a market order to start trading.</div>
+      </div>
+      <div class="table-wrap" id="historyView" hidden>
+        <table class="data-table">
+          <thead><tr><th>Time</th><th>Event</th><th>Market</th><th>Details</th><th>PnL</th></tr></thead>
+          <tbody id="historyBody"></tbody>
+        </table>
+        <div class="empty" id="historyEmpty">No trades yet.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Right: order panel + account -->
+  <aside class="right-col">
+    <div class="panel order-panel">
+      <div class="side-toggle" role="group" aria-label="Order side">
+        <button class="side-btn long active" id="sideLong" type="button">Long</button>
+        <button class="side-btn short" id="sideShort" type="button">Short</button>
+      </div>
+      <div class="order-type-row">
+        <span class="order-type active">Market</span>
+        <span class="leverage-label">Leverage <strong id="levValue">10x</strong></span>
+      </div>
+      <input type="range" id="levSlider" min="1" max="50" step="1" value="10" aria-label="Leverage">
+      <div class="lev-marks"><span>1x</span><span>10x</span><span>20x</span><span>30x</span><span>40x</span><span>50x</span></div>
+
+      <label class="field-label" for="sizeUsd">Size (USD)</label>
+      <div class="input-row">
+        <input type="number" id="sizeUsd" value="1000" min="0" step="any" inputmode="decimal">
+        <span class="input-suffix">USDC</span>
+      </div>
+      <div class="pct-row">
+        <button type="button" data-pct="10">10%</button>
+        <button type="button" data-pct="25">25%</button>
+        <button type="button" data-pct="50">50%</button>
+        <button type="button" data-pct="100">Max</button>
+      </div>
+      <label class="field-label" for="sizeCoin">Size (<span id="sizeCoinSymbol">SOL</span>)</label>
+      <div class="input-row">
+        <input type="number" id="sizeCoin" min="0" step="any" inputmode="decimal">
+        <span class="input-suffix" id="sizeCoinSuffix">SOL</span>
+      </div>
+
+      <dl class="order-summary">
+        <div><dt>Entry Price (est.)</dt><dd id="sumEntry">—</dd></div>
+        <div><dt>Liquidation Price</dt><dd id="sumLiq">—</dd></div>
+        <div><dt>Margin Required</dt><dd id="sumMargin">—</dd></div>
+        <div><dt>Fee (0.035%)</dt><dd id="sumFee">—</dd></div>
+        <div><dt>Available</dt><dd id="sumAvail">—</dd></div>
+      </dl>
+      <button class="place-btn long" id="placeBtn" type="button">Long SOL-PERP</button>
+      <p class="order-note">Paper order against live prices. Funding is charged every 60s in this demo (8h rate ÷ 480).</p>
+    </div>
+
+    <div class="panel account-panel">
+      <div class="panel-head"><span class="chart-title">Account</span><span class="panel-note">paper · USDC</span></div>
+      <dl class="order-summary account-summary">
+        <div><dt>Equity</dt><dd id="accEquity">10,000.00</dd></div>
+        <div><dt>Available Balance</dt><dd id="accAvail">10,000.00</dd></div>
+        <div><dt>Margin Used</dt><dd id="accMargin">0.00</dd></div>
+        <div><dt>Unrealized PnL</dt><dd id="accUpnl">0.00</dd></div>
+        <div><dt>Realized PnL</dt><dd id="accRpnl">0.00</dd></div>
+      </dl>
+    </div>
+  </aside>
+</main>
+
+<footer class="footer">
+  <span>SolPerp — perpetuals terminal for Solana markets.</span>
+  <span>Prices: Jupiter Price API · Chart history: Coinbase · Fallback: CoinGecko.</span>
+  <span>Paper trading demo. Not financial advice. Liquidations are real in the engine — your margin can go to zero.</span>
+</footer>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>
