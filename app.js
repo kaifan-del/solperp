@@ -18,8 +18,9 @@ const FUNDING_INTERVAL_MS = 60_000; // demo-accelerated funding charge
 const START_BALANCE = 10_000;
 const VAULT_SEED = 1_000_000;      // paper USDC seeded into the liquidity vault
 const REPEG_ALPHA = 0.12;          // vAMM peg pull toward index per tick
-const TFS = [60,300,900,3600,14400]; // chart timeframes (seconds): 1m 5m 15m 1h 4h
-const TF_LABEL = {60:'1m',300:'5m',900:'15m',3600:'1h',14400:'4h'};
+const TFS = [60,300,900,3600,14400,28800,43200,86400,259200,604800];
+const TF_LABEL = {60:'1m',300:'5m',900:'15m',3600:'1h',14400:'4h',28800:'8h',
+  43200:'12h',86400:'1d',259200:'3d',604800:'1w'};
 
 const $ = id => document.getElementById(id);
 const clamp = (v,a,b)=>Math.min(b,Math.max(a,v));
@@ -279,44 +280,75 @@ function applyTick(id, price){
 }
 
 /* seed chart history per timeframe + 24h stats from Coinbase (best effort).
-   Coinbase granularities cover 60/300/900/3600; 4h is aggregated from 1h. */
-async function seedTf(m, tf){
-  const s=marketState[m.id];
-  try{
-    const end=new Date(), start=new Date(Date.now()-240*tf*1000);
-    const iso=d=>d.toISOString().replace(/\.\d+Z$/,'Z');
+   Coinbase granularities cover 60/300/900/3600/86400; 4h/8h/12h are
+   aggregated from paged 1h history, 3d/1w from paged 1d history. */
+async function fetchCandles(m, gran, count){
+  const byT=new Map();
+  let end=Date.now();
+  const iso=ms=>new Date(ms).toISOString().replace(/\.\d+Z$/,'Z');
+  // Coinbase caps each response at 300 candles, so page backwards in chunks.
+  for(let page=0; page<Math.ceil(count/290)+1 && byT.size<count; page++){
+    const want=Math.min(290, count-byT.size);
+    const start=end-want*gran*1000;
     const r=await fetch('https://api.exchange.coinbase.com/products/'+m.cb+
-      '/candles?granularity='+tf+'&start='+iso(start)+'&end='+iso(end));
-    if(!r.ok) return;
+      '/candles?granularity='+gran+'&start='+iso(start)+'&end='+iso(end));
+    if(!r.ok) break;
     const rows=await r.json();
-    if(!Array.isArray(rows)||!rows.length) return;
-    const seeded=rows.map(rw=>({t:rw[0]*1000,l:rw[1],h:rw[2],o:rw[3],c:rw[4]}))
-      .sort((a,b)=>a.t-b.t);
-    const liveBucket=Math.floor(Date.now()/(tf*1000))*(tf*1000);
-    s.candlesByTf[tf]=seeded.filter(c=>c.t<liveBucket).concat(
-      s.candlesByTf[tf].filter(c=>c.t>=liveBucket));
-    if(tf===60 && !(s.index>0)) applyTick(m.id, seeded[seeded.length-1].c);
+    if(!Array.isArray(rows)||!rows.length) break;
+    for(const rw of rows)
+      byT.set(rw[0]*1000,{t:rw[0]*1000,l:rw[1],h:rw[2],o:rw[3],c:rw[4]});
+    end=start;
+  }
+  return [...byT.values()].sort((a,b)=>a.t-b.t).slice(-count);
+}
+function storeSeed(m, tf, seeded){
+  if(!seeded.length) return;
+  const s=marketState[m.id];
+  const liveBucket=Math.floor(Date.now()/(tf*1000))*(tf*1000);
+  s.candlesByTf[tf]=seeded.filter(c=>c.t<liveBucket).concat(
+    s.candlesByTf[tf].filter(c=>c.t>=liveBucket));
+}
+async function seedTf(m, tf){
+  try{
+    const seeded=await fetchCandles(m,tf,240);
+    storeSeed(m,tf,seeded);
+    const s=marketState[m.id];
+    if(tf===60 && seeded.length && !(s.index>0))
+      applyTick(m.id, seeded[seeded.length-1].c);
   }catch(e){/* history is optional */}
 }
-function aggregate4h(m){
-  const s=marketState[m.id], src=s.candlesByTf[3600];
+function aggregateTf(m, src, tf){
   if(!src.length) return;
-  const liveBucket=Math.floor(Date.now()/14400000)*14400000;
+  const s=marketState[m.id], span=tf*1000;
+  const liveBucket=Math.floor(Date.now()/span)*span;
   const buckets=new Map();
   for(const c of src){
-    const t=Math.floor(c.t/14400000)*14400000;
+    const t=Math.floor(c.t/span)*span;
     if(t>=liveBucket) continue; // live bucket is built from ticks
     const b=buckets.get(t);
     if(!b) buckets.set(t,{t,o:c.o,h:c.h,l:c.l,c:c.c});
     else { b.h=Math.max(b.h,c.h); b.l=Math.min(b.l,c.l); b.c=c.c; }
   }
-  s.candlesByTf[14400]=[...buckets.values()].sort((a,b)=>a.t-b.t).concat(
-    s.candlesByTf[14400].filter(c=>c.t>=liveBucket));
+  s.candlesByTf[tf]=[...buckets.values()].sort((a,b)=>a.t-b.t).concat(
+    s.candlesByTf[tf].filter(c=>c.t>=liveBucket));
 }
 async function seedMarket(m){
   const s=marketState[m.id];
-  await Promise.all([60,300,900,3600].map(tf=>seedTf(m,tf)));
-  aggregate4h(m);
+  await Promise.all([
+    ...[60,300,900].map(tf=>seedTf(m,tf)),
+    // deep 1h history (fills 90 x 12h) and deep 1d history (fills 90 x 1w);
+    // the tail of each also seeds the native 1h / 1d chart
+    (async()=>{ try{
+      const hourly=await fetchCandles(m,3600,1092);
+      storeSeed(m,3600,hourly.slice(-240));
+      for(const tf of [14400,28800,43200]) aggregateTf(m,hourly,tf);
+    }catch(e){/* history is optional */} })(),
+    (async()=>{ try{
+      const daily=await fetchCandles(m,86400,637);
+      storeSeed(m,86400,daily.slice(-240));
+      for(const tf of [259200,604800]) aggregateTf(m,daily,tf);
+    }catch(e){/* history is optional */} })(),
+  ]);
   try{
     const r=await fetch('https://api.exchange.coinbase.com/products/'+m.cb+'/stats');
     if(r.ok){ const d=await r.json();
@@ -510,9 +542,13 @@ function drawChart(){
   for(let i=0;i<candles.length;i+=step){
     const x=(i+0.5)/candles.length*plotW;
     const d=new Date(candles[i].t);
-    const label=timeframe>=14400
-      ? (d.getMonth()+1)+'/'+d.getDate()+' '+fmtTime(candles[i].t).slice(0,5)
-      : fmtTime(candles[i].t).slice(0,5);
+    const label=timeframe>=259200
+      ? (d.getMonth()+1)+'/'+d.getDate()+'/'+String(d.getFullYear()).slice(2)
+      : timeframe>=86400
+        ? (d.getMonth()+1)+'/'+d.getDate()
+        : timeframe>=14400
+          ? (d.getMonth()+1)+'/'+d.getDate()+' '+fmtTime(candles[i].t).slice(0,5)
+          : fmtTime(candles[i].t).slice(0,5);
     ctx.fillStyle='#5c6f80'; ctx.fillText(label,x,H-6);
   }
   // candles

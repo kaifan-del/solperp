@@ -22,9 +22,11 @@ and provide liquidity to the vault.
 - **Live prices** from the Jupiter Price API (Solana-native), polled every 2 seconds,
   with automatic fallback to CoinGecko and then to a clearly-labeled simulated feed —
   the UI never dies or shows NaN. The active source is always shown in the header.
-- **Candlestick chart** with timeframe selector (**1m / 5m / 15m / 1h / 4h**), seeded
-  with history from Coinbase (4h aggregated from 1h candles), then kept live from
-  ticks on every timeframe. Open-position entry prices are drawn on the chart.
+- **Candlestick chart** with timeframe selector
+  (**1m / 5m / 15m / 1h / 4h / 8h / 12h / 1d / 3d / 1w**), seeded with history
+  from Coinbase (4h/8h/12h aggregated from 1h candles, 3d/1w from 1d candles),
+  then kept live from ticks on every timeframe. Open-position entry prices are
+  drawn on the chart.
 - **Virtual AMM (vAMM)** per market: virtual base/quote reserves on a
   constant-product curve (`x·y = k`). Mark price comes from the curve, orders fill
   against it with real price impact, and the order book depth is derived from the
