@@ -256,6 +256,19 @@ function checkLiquidations(marketId){
         p.size.toFixed(m.sizeDec)+' '+m.coin+' · liq '+fmtPrice(m,liq), -p.margin);
       saveAccount(); renderPositions(); renderAccount(); renderOrderSummary();
       toast('Position liquidated', m.pair+' margin of '+fmtUsd(p.margin)+' USDC lost.','error');
+    } else {
+      // Margin call warning: fires once when 20% of the position margin is
+      // consumed, re-arms if the position recovers.
+      const remaining = p.margin>0 ? (p.margin+posUpnl(p))/p.margin : 1;
+      if(remaining<=0.8 && !p.marginWarned){
+        p.marginWarned=true;
+        const m=marketState[p.market].def;
+        toast('Margin call warning',
+          m.pair+' '+p.side+' approaching liquidation at '+fmtPrice(m,liq)+
+          '. Close the position or reduce risk.','warn');
+      } else if(remaining>0.9 && p.marginWarned){
+        p.marginWarned=false;
+      }
     }
   }
 }

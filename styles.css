@@ -150,6 +150,7 @@ input[type=range]{width:100%;accent-color:var(--accent);height:22px;cursor:point
 .toast{background:var(--panel2);border:1px solid var(--border2);border-left:3px solid var(--accent);
   border-radius:8px;padding:10px 13px;box-shadow:0 8px 28px rgba(0,0,0,.5);animation:slidein .18s ease-out}
 .toast.error{border-left-color:var(--red)}
+.toast.warn{border-left-color:var(--amber)}
 .toast.success{border-left-color:var(--green)}
 .toast strong{display:block;margin-bottom:1px}
 .toast span{color:var(--muted)}
